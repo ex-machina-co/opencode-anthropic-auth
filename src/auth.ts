@@ -24,7 +24,22 @@ type TokenResponse = {
   expires_in: number
 }
 
-const TOKEN_TIMEOUT_MS = 30_000
+// Must be well under OpenCode's outer credential-refresh timeout (~30s) so we can retry within it.
+const TOKEN_TIMEOUT_MS = 10_000
+// Attempts for refresh failures before a request can be dispatched (DNS lookup, refused or unreachable connect):
+// the provider never receives the token, so retrying cannot replay a consumed one. Anything past dispatch keeps
+// the single-attempt rule below.
+const UNDISPATCHED_REFRESH_BASE_DELAY_MS = 500
+const UNDISPATCHED_REFRESH_MAX_DELAY_MS = 30_000
+const UNDISPATCHED_REFRESH_MAX_WAIT_MS = 2 * 60 * 60_000
+const UNDISPATCHED_REFRESH_MAX_ATTEMPTS = 240
+
+function undispatchedRefreshDelayMs(attempt: number): number {
+  return Math.min(
+    UNDISPATCHED_REFRESH_BASE_DELAY_MS * 2 ** attempt,
+    UNDISPATCHED_REFRESH_MAX_DELAY_MS,
+  )
+}
 const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
 const MAX_TOKEN_LENGTH = 8 * 1024
 const MAX_CALLBACK_INPUT_BYTES = 16 * 1024
@@ -109,55 +124,110 @@ async function parseTokenResponse(response: Response) {
   }
 }
 
-function isTransientNetworkError(error: unknown): boolean {
+type NetworkError = {
+  name: string | undefined
+  code: string | undefined
+  message: string
+}
+
+const TRANSIENT_NAMES = new Set(['TimeoutError', 'AbortError'])
+// A dispatched request may have reached the provider before these fired, so replaying the token is unsafe.
+const TRANSIENT_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+])
+const TRANSIENT_MESSAGES = [
+  'fetch failed',
+  'terminated',
+  'network error',
+  'socket hang up',
+  'other side closed',
+]
+// These happen before dispatch: the provider cannot have consumed the token.
+// ENETUNREACH/EHOSTUNREACH are intentionally excluded: they can also occur mid-flight
+// (e.g. ICMP unreachable or interface down after send), so they are not provably pre-dispatch.
+const UNDISPATCHED_CODES = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'EADDRNOTAVAIL',
+  'UND_ERR_CONNECT_TIMEOUT',
+])
+const UNDISPATCHED_MESSAGES = [
+  'getaddrinfo',
+  'enotfound',
+  'eai_again',
+  'econnrefused',
+  'eaddrnotavail',
+  'name or service not known',
+  'temporary failure in name resolution',
+]
+
+function causeChain(error: unknown): NetworkError[] {
+  const out: NetworkError[] = []
   const seen = new WeakSet<object>()
   let current: unknown = error
 
-  for (let depth = 0; depth < 8; depth++) {
-    if (typeof current !== 'object' || current === null) return false
-    if (seen.has(current)) return false
+  for (
+    let depth = 0;
+    depth < 8 && typeof current === 'object' && current !== null;
+    depth++
+  ) {
+    if (seen.has(current)) return out
     seen.add(current)
-
-    if (
-      'name' in current &&
-      (current.name === 'TimeoutError' || current.name === 'AbortError')
-    ) {
-      return true
-    }
-
-    if ('code' in current) {
-      const code = current.code
-      if (
-        code === 'ECONNRESET' ||
-        code === 'ECONNREFUSED' ||
-        code === 'ETIMEDOUT' ||
-        code === 'EPIPE' ||
-        code === 'ENETUNREACH' ||
-        code === 'EAI_AGAIN' ||
-        code === 'UND_ERR_CONNECT_TIMEOUT' ||
-        code === 'UND_ERR_SOCKET'
-      ) {
-        return true
-      }
-    }
-
-    const message =
-      current instanceof Error ? current.message.toLowerCase() : ''
-    if (
-      message === 'fetch failed' ||
-      message === 'terminated' ||
-      message === 'network error' ||
-      message.includes('socket hang up') ||
-      message.includes('other side closed')
-    ) {
-      return true
-    }
-
-    if (!('cause' in current)) return false
+    out.push({
+      name:
+        'name' in current && typeof current.name === 'string'
+          ? current.name
+          : undefined,
+      code:
+        'code' in current && typeof current.code === 'string'
+          ? current.code
+          : undefined,
+      message: current instanceof Error ? current.message.toLowerCase() : '',
+    })
+    if (!('cause' in current)) return out
     current = current.cause
   }
 
-  return false
+  return out
+}
+
+function hasCode(codes: ReadonlySet<string>, err: NetworkError): boolean {
+  return err.code !== undefined && codes.has(err.code)
+}
+
+function hasMessage(markers: readonly string[], err: NetworkError): boolean {
+  return markers.some((marker) => err.message.includes(marker))
+}
+
+function isTransientNetworkError(error: unknown): boolean {
+  return causeChain(error).some(
+    (err) =>
+      (err.name !== undefined && TRANSIENT_NAMES.has(err.name)) ||
+      hasCode(TRANSIENT_CODES, err) ||
+      hasMessage(TRANSIENT_MESSAGES, err),
+  )
+}
+
+/**
+ * Whether a failure happened before the HTTP request could be dispatched, so the provider cannot have consumed
+ * the refresh token. Bun surfaces DNS failures as a bare `getaddrinfo ENOTFOUND <host>` message, hence message
+ * markers alongside codes.
+ */
+function isUndispatchedNetworkError(error: unknown): boolean {
+  return causeChain(error).some(
+    (err) =>
+      hasCode(UNDISPATCHED_CODES, err) ||
+      hasMessage(UNDISPATCHED_MESSAGES, err),
+  )
 }
 
 export type AuthorizationResult = {
@@ -315,13 +385,19 @@ export async function exchange(
 
 export type RefreshResult =
   | { type: 'success'; refresh: string; access: string; expires: number }
-  | { type: 'failed'; status: number }
+  // `undispatched`: the failure happened before the request could reach the provider, so the token was not
+  // consumed and the failure is not ambiguous — callers must not block the token for it.
+  | { type: 'failed'; status: number; undispatched?: boolean }
 
 /**
  * Exchange a refresh token for a new access/refresh token pair.
  * Refresh tokens may rotate after a request reaches the provider. Retrying an
- * ambiguous 5xx, timeout, network failure, or response-body failure can replay
- * an already consumed token, so each call makes exactly one token request.
+ * ambiguous 5xx or response-body failure can replay an already consumed token,
+ * so each call makes exactly one token request once a request may have been
+ * dispatched. Network/timeout failures where we got no usable response are
+ * retried with bounded exponential backoff; undispatched failures (DNS lookup,
+ * refused/unreachable connect) are also marked undispatched so callers do not
+ * block the token.
  */
 export async function refreshToken(
   refreshTokenValue: string,
@@ -330,37 +406,74 @@ export async function refreshToken(
     return { type: 'failed', status: 400 }
   }
 
-  try {
-    const response = await fetch(TOKEN_URL, {
-      method: 'POST',
-      signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
-      redirect: 'error',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/plain, */*',
-        'User-Agent': 'axios/1.13.6',
-      },
-      body: JSON.stringify({
-        grant_type: 'refresh_token',
-        refresh_token: refreshTokenValue,
-        client_id: CLIENT_ID,
-      }),
-    })
+  const started = Date.now()
+  for (
+    let attempt = 0;
+    attempt < UNDISPATCHED_REFRESH_MAX_ATTEMPTS;
+    attempt++
+  ) {
+    try {
+      const response = await fetch(TOKEN_URL, {
+        method: 'POST',
+        signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+        redirect: 'error',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/plain, */*',
+          'User-Agent': 'axios/1.13.6',
+        },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: refreshTokenValue,
+          client_id: CLIENT_ID,
+        }),
+      })
 
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {})
-      return { type: 'failed', status: response.status }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {})
+        return { type: 'failed', status: response.status }
+      }
+
+      // The provider has answered, so it may already have rotated the token: a body-read failure is terminal and
+      // keeps the HTTP status so the caller blocks the token instead of replaying it.
+      let tokens: Awaited<ReturnType<typeof parseTokenResponse>>
+      try {
+        tokens = await parseTokenResponse(response)
+      } catch (error) {
+        if (isTransientNetworkError(error)) {
+          return { type: 'failed', status: response.status }
+        }
+        throw error
+      }
+      if (!tokens) return { type: 'failed', status: response.status }
+
+      return {
+        type: 'success',
+        ...tokens,
+      }
+    } catch (error) {
+      const undispatched = isUndispatchedNetworkError(error)
+      if (undispatched || isTransientNetworkError(error)) {
+        const delay = undispatchedRefreshDelayMs(attempt)
+        const last = attempt + 1 >= UNDISPATCHED_REFRESH_MAX_ATTEMPTS
+        if (
+          !last &&
+          Date.now() - started + delay < UNDISPATCHED_REFRESH_MAX_WAIT_MS
+        ) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, delay)
+          })
+          continue
+        }
+        return {
+          type: 'failed',
+          status: 0,
+          ...(undispatched ? { undispatched: true } : {}),
+        }
+      }
+      throw error
     }
-
-    const tokens = await parseTokenResponse(response)
-    if (!tokens) return { type: 'failed', status: response.status }
-
-    return {
-      type: 'success',
-      ...tokens,
-    }
-  } catch (error) {
-    if (isTransientNetworkError(error)) return { type: 'failed', status: 0 }
-    throw error
   }
+
+  return { type: 'failed', status: 0 }
 }

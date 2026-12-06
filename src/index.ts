@@ -565,7 +565,15 @@ export default Plugin.define({
             throw error
           }
           if (result.type === 'failed') {
-            if (isAmbiguousRefreshFailure(result.status)) {
+            // Undispatched failures never reached the provider, so the token was not consumed: they are not
+            // ambiguous and must not block it (a flaky DNS/connect must not brick the credential).
+            // Network/timeout failures with no usable response (status 0) are also not blocked: they are
+            // retried with backoff and blocking them bricks auth on flaky networks.
+            if (
+              !result.undispatched &&
+              result.status !== 0 &&
+              isAmbiguousRefreshFailure(result.status)
+            ) {
               blockRefreshToken(key, result.status)
             }
             throw new Error(`Anthropic token refresh failed: ${result.status}`)
