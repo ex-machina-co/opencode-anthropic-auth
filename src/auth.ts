@@ -28,8 +28,16 @@ const TOKEN_TIMEOUT_MS = 30_000
 // Attempts for refresh failures before a request can be dispatched (DNS lookup, refused or unreachable connect):
 // the provider never receives the token, so retrying cannot replay a consumed one. Anything past dispatch keeps
 // the single-attempt rule below.
-const UNDISPATCHED_REFRESH_ATTEMPTS = 3
-const UNDISPATCHED_REFRESH_DELAYS_MS = [250, 750] as const
+const UNDISPATCHED_REFRESH_ATTEMPTS = 10
+const UNDISPATCHED_REFRESH_BASE_DELAY_MS = 500
+const UNDISPATCHED_REFRESH_MAX_DELAY_MS = 30_000
+
+function undispatchedRefreshDelayMs(attempt: number): number {
+  return Math.min(
+    UNDISPATCHED_REFRESH_BASE_DELAY_MS * 2 ** attempt,
+    UNDISPATCHED_REFRESH_MAX_DELAY_MS,
+  )
+}
 const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
 const MAX_TOKEN_LENGTH = 8 * 1024
 const MAX_CALLBACK_INPUT_BYTES = 16 * 1024
@@ -429,7 +437,7 @@ export async function refreshToken(
       if (isUndispatchedNetworkError(error)) {
         if (attempt + 1 < UNDISPATCHED_REFRESH_ATTEMPTS) {
           await new Promise<void>((resolve) => {
-            setTimeout(resolve, UNDISPATCHED_REFRESH_DELAYS_MS[attempt] ?? 0)
+            setTimeout(resolve, undispatchedRefreshDelayMs(attempt))
           })
           continue
         }

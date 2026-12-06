@@ -544,9 +544,14 @@ describe('integration registration', () => {
     const refresh = `undispatched-${crypto.randomUUID()}`
     let tokenRequests = 0
     const originalFetch = globalThis.fetch
+    const originalSetTimeout = globalThis.setTimeout
+    globalThis.setTimeout = ((handler: () => unknown) => {
+      handler()
+      return 0
+    }) as unknown as typeof setTimeout
     globalThis.fetch = mock(() => {
       tokenRequests++
-      if (tokenRequests <= 3) {
+      if (tokenRequests <= 10) {
         return Promise.reject(
           new TypeError('getaddrinfo ENOTFOUND platform.claude.com'),
         )
@@ -576,7 +581,7 @@ describe('integration registration', () => {
       )
       const rotated = await registration.refresh(credential)
 
-      expect(tokenRequests).toBe(4)
+      expect(tokenRequests).toBe(11)
       expect(rotated).toEqual({
         type: 'oauth',
         methodID: 'claude-max',
@@ -586,6 +591,7 @@ describe('integration registration', () => {
       })
     } finally {
       globalThis.fetch = originalFetch
+      globalThis.setTimeout = originalSetTimeout
     }
   })
 

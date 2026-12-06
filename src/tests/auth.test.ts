@@ -528,6 +528,12 @@ describe('refreshToken', () => {
 
   test('reports exhausted undispatched failures without consuming the token', async () => {
     let attempts = 0
+    spyOn(globalThis, 'setTimeout').mockImplementation(((
+      handler: () => unknown,
+    ) => {
+      handler()
+      return 0
+    }) as unknown as typeof setTimeout)
     spyOn(globalThis, 'fetch').mockImplementation((() => {
       attempts++
       return Promise.reject(
@@ -540,7 +546,7 @@ describe('refreshToken', () => {
     const result = await refreshToken('old-refresh')
 
     expect(result).toEqual({ type: 'failed', status: 0, undispatched: true })
-    expect(attempts).toBe(3)
+    expect(attempts).toBe(10)
   })
 
   test('does not retry non-network exceptions', async () => {
