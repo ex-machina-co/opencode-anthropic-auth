@@ -114,107 +114,111 @@ async function parseTokenResponse(response: Response) {
   }
 }
 
-function isTransientNetworkError(error: unknown): boolean {
+type NetworkError = {
+  name: string | undefined
+  code: string | undefined
+  message: string
+}
+
+const TRANSIENT_NAMES = new Set(['TimeoutError', 'AbortError'])
+// A dispatched request may have reached the provider before these fired, so replaying the token is unsafe.
+const TRANSIENT_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+])
+const TRANSIENT_MESSAGES = [
+  'fetch failed',
+  'terminated',
+  'network error',
+  'socket hang up',
+  'other side closed',
+]
+// These happen before dispatch: the provider cannot have consumed the token.
+const UNDISPATCHED_CODES = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EADDRNOTAVAIL',
+  'UND_ERR_CONNECT_TIMEOUT',
+])
+const UNDISPATCHED_MESSAGES = [
+  'getaddrinfo',
+  'enotfound',
+  'eai_again',
+  'econnrefused',
+  'enetunreach',
+  'ehostunreach',
+  'eaddrnotavail',
+  'name or service not known',
+  'temporary failure in name resolution',
+]
+
+function causeChain(error: unknown): NetworkError[] {
+  const out: NetworkError[] = []
   const seen = new WeakSet<object>()
   let current: unknown = error
 
-  for (let depth = 0; depth < 8; depth++) {
-    if (typeof current !== 'object' || current === null) return false
-    if (seen.has(current)) return false
+  for (
+    let depth = 0;
+    depth < 8 && typeof current === 'object' && current !== null;
+    depth++
+  ) {
+    if (seen.has(current)) return out
     seen.add(current)
-
-    if (
-      'name' in current &&
-      (current.name === 'TimeoutError' || current.name === 'AbortError')
-    ) {
-      return true
-    }
-
-    if ('code' in current) {
-      const code = current.code
-      if (
-        code === 'ECONNRESET' ||
-        code === 'ECONNREFUSED' ||
-        code === 'ETIMEDOUT' ||
-        code === 'EPIPE' ||
-        code === 'ENETUNREACH' ||
-        code === 'EAI_AGAIN' ||
-        code === 'UND_ERR_CONNECT_TIMEOUT' ||
-        code === 'UND_ERR_SOCKET'
-      ) {
-        return true
-      }
-    }
-
-    const message =
-      current instanceof Error ? current.message.toLowerCase() : ''
-    if (
-      message === 'fetch failed' ||
-      message === 'terminated' ||
-      message === 'network error' ||
-      message.includes('socket hang up') ||
-      message.includes('other side closed')
-    ) {
-      return true
-    }
-
-    if (!('cause' in current)) return false
+    out.push({
+      name:
+        'name' in current && typeof current.name === 'string'
+          ? current.name
+          : undefined,
+      code:
+        'code' in current && typeof current.code === 'string'
+          ? current.code
+          : undefined,
+      message: current instanceof Error ? current.message.toLowerCase() : '',
+    })
+    if (!('cause' in current)) return out
     current = current.cause
   }
 
-  return false
+  return out
+}
+
+function hasCode(codes: ReadonlySet<string>, err: NetworkError): boolean {
+  return err.code !== undefined && codes.has(err.code)
+}
+
+function hasMessage(markers: readonly string[], err: NetworkError): boolean {
+  return markers.some((marker) => err.message.includes(marker))
+}
+
+function isTransientNetworkError(error: unknown): boolean {
+  return causeChain(error).some(
+    (err) =>
+      (err.name !== undefined && TRANSIENT_NAMES.has(err.name)) ||
+      hasCode(TRANSIENT_CODES, err) ||
+      hasMessage(TRANSIENT_MESSAGES, err),
+  )
 }
 
 /**
  * Whether a failure happened before the HTTP request could be dispatched, so the provider cannot have consumed
- * the refresh token: DNS lookup failures, refused or unreachable connects, and connect timeouts. Bun surfaces DNS
- * failures as a bare `getaddrinfo ENOTFOUND <host>` message, hence the message checks alongside the codes.
+ * the refresh token. Bun surfaces DNS failures as a bare `getaddrinfo ENOTFOUND <host>` message, hence message
+ * markers alongside codes.
  */
 function isUndispatchedNetworkError(error: unknown): boolean {
-  const seen = new WeakSet<object>()
-  let current: unknown = error
-
-  for (let depth = 0; depth < 8; depth++) {
-    if (typeof current !== 'object' || current === null) return false
-    if (seen.has(current)) return false
-    seen.add(current)
-
-    if ('code' in current) {
-      const code = current.code
-      if (
-        code === 'ENOTFOUND' ||
-        code === 'EAI_AGAIN' ||
-        code === 'ECONNREFUSED' ||
-        code === 'ENETUNREACH' ||
-        code === 'EHOSTUNREACH' ||
-        code === 'EADDRNOTAVAIL' ||
-        code === 'UND_ERR_CONNECT_TIMEOUT'
-      ) {
-        return true
-      }
-    }
-
-    const message =
-      current instanceof Error ? current.message.toLowerCase() : ''
-    if (
-      message.includes('getaddrinfo') ||
-      message.includes('enotfound') ||
-      message.includes('eai_again') ||
-      message.includes('econnrefused') ||
-      message.includes('enetunreach') ||
-      message.includes('ehostunreach') ||
-      message.includes('eaddrnotavail') ||
-      message.includes('name or service not known') ||
-      message.includes('temporary failure in name resolution')
-    ) {
-      return true
-    }
-
-    if (!('cause' in current)) return false
-    current = current.cause
-  }
-
-  return false
+  return causeChain(error).some(
+    (err) =>
+      hasCode(UNDISPATCHED_CODES, err) ||
+      hasMessage(UNDISPATCHED_MESSAGES, err),
+  )
 }
 
 export type AuthorizationResult = {
