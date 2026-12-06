@@ -434,7 +434,17 @@ export async function refreshToken(
         return { type: 'failed', status: response.status }
       }
 
-      const tokens = await parseTokenResponse(response)
+      // The provider has answered, so it may already have rotated the token: a body-read failure is terminal and
+      // keeps the HTTP status so the caller blocks the token instead of replaying it.
+      let tokens: Awaited<ReturnType<typeof parseTokenResponse>>
+      try {
+        tokens = await parseTokenResponse(response)
+      } catch (error) {
+        if (isTransientNetworkError(error)) {
+          return { type: 'failed', status: response.status }
+        }
+        throw error
+      }
       if (!tokens) return { type: 'failed', status: response.status }
 
       return {

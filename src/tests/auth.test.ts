@@ -665,7 +665,7 @@ describe('refreshToken', () => {
     expect(timeoutSpy).toHaveBeenCalledWith(10_000)
   })
 
-  test('retries when token response body streaming times out', async () => {
+  test('does not retry when token response body streaming times out', async () => {
     let attempts = 0
     const timeout = new AbortController()
     spyOn(AbortSignal, 'timeout').mockReturnValue(timeout.signal)
@@ -705,11 +705,11 @@ describe('refreshToken', () => {
 
     const result = await refreshToken('old-refresh')
 
-    expect(result.type).toBe('success')
-    expect(attempts).toBe(2)
+    expect(result).toEqual({ type: 'failed', status: 200 })
+    expect(attempts).toBe(1)
   })
 
-  test('retries a terminated token response body', async () => {
+  test('does not retry a terminated token response body', async () => {
     let attempts = 0
     spyOn(globalThis, 'setTimeout').mockImplementation(((
       handler: () => unknown,
@@ -742,7 +742,7 @@ describe('refreshToken', () => {
 
     const result = await refreshToken('old-refresh')
 
-    expect(result.type).toBe('success')
-    expect(attempts).toBe(2)
+    expect(result).toEqual({ type: 'failed', status: 200 })
+    expect(attempts).toBe(1)
   })
 })
