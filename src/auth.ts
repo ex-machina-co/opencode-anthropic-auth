@@ -25,6 +25,11 @@ type TokenResponse = {
 }
 
 const TOKEN_TIMEOUT_MS = 30_000
+// Attempts for refresh failures before a request can be dispatched (DNS lookup, refused or unreachable connect):
+// the provider never receives the token, so retrying cannot replay a consumed one. Anything past dispatch keeps
+// the single-attempt rule below.
+const UNDISPATCHED_REFRESH_ATTEMPTS = 3
+const UNDISPATCHED_REFRESH_DELAYS_MS = [250, 750] as const
 const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
 const MAX_TOKEN_LENGTH = 8 * 1024
 const MAX_CALLBACK_INPUT_BYTES = 16 * 1024
@@ -149,6 +154,58 @@ function isTransientNetworkError(error: unknown): boolean {
       message === 'network error' ||
       message.includes('socket hang up') ||
       message.includes('other side closed')
+    ) {
+      return true
+    }
+
+    if (!('cause' in current)) return false
+    current = current.cause
+  }
+
+  return false
+}
+
+/**
+ * Whether a failure happened before the HTTP request could be dispatched, so the provider cannot have consumed
+ * the refresh token: DNS lookup failures, refused or unreachable connects, and connect timeouts. Bun surfaces DNS
+ * failures as a bare `getaddrinfo ENOTFOUND <host>` message, hence the message checks alongside the codes.
+ */
+function isUndispatchedNetworkError(error: unknown): boolean {
+  const seen = new WeakSet<object>()
+  let current: unknown = error
+
+  for (let depth = 0; depth < 8; depth++) {
+    if (typeof current !== 'object' || current === null) return false
+    if (seen.has(current)) return false
+    seen.add(current)
+
+    if ('code' in current) {
+      const code = current.code
+      if (
+        code === 'ENOTFOUND' ||
+        code === 'EAI_AGAIN' ||
+        code === 'ECONNREFUSED' ||
+        code === 'ENETUNREACH' ||
+        code === 'EHOSTUNREACH' ||
+        code === 'EADDRNOTAVAIL' ||
+        code === 'UND_ERR_CONNECT_TIMEOUT'
+      ) {
+        return true
+      }
+    }
+
+    const message =
+      current instanceof Error ? current.message.toLowerCase() : ''
+    if (
+      message.includes('getaddrinfo') ||
+      message.includes('enotfound') ||
+      message.includes('eai_again') ||
+      message.includes('econnrefused') ||
+      message.includes('enetunreach') ||
+      message.includes('ehostunreach') ||
+      message.includes('eaddrnotavail') ||
+      message.includes('name or service not known') ||
+      message.includes('temporary failure in name resolution')
     ) {
       return true
     }
@@ -315,13 +372,18 @@ export async function exchange(
 
 export type RefreshResult =
   | { type: 'success'; refresh: string; access: string; expires: number }
-  | { type: 'failed'; status: number }
+  // `undispatched`: the failure happened before the request could reach the provider, so the token was not
+  // consumed and the failure is not ambiguous — callers must not block the token for it.
+  | { type: 'failed'; status: number; undispatched?: boolean }
 
 /**
  * Exchange a refresh token for a new access/refresh token pair.
  * Refresh tokens may rotate after a request reaches the provider. Retrying an
  * ambiguous 5xx, timeout, network failure, or response-body failure can replay
- * an already consumed token, so each call makes exactly one token request.
+ * an already consumed token, so each call makes exactly one token request once
+ * a request may have been dispatched. Undispatched failures (DNS lookup,
+ * refused or unreachable connect) never reach the provider: those alone are
+ * retried a bounded number of times and reported as undispatched.
  */
 export async function refreshToken(
   refreshTokenValue: string,
@@ -330,37 +392,50 @@ export async function refreshToken(
     return { type: 'failed', status: 400 }
   }
 
-  try {
-    const response = await fetch(TOKEN_URL, {
-      method: 'POST',
-      signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
-      redirect: 'error',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json, text/plain, */*',
-        'User-Agent': 'axios/1.13.6',
-      },
-      body: JSON.stringify({
-        grant_type: 'refresh_token',
-        refresh_token: refreshTokenValue,
-        client_id: CLIENT_ID,
-      }),
-    })
+  for (let attempt = 0; attempt < UNDISPATCHED_REFRESH_ATTEMPTS; attempt++) {
+    try {
+      const response = await fetch(TOKEN_URL, {
+        method: 'POST',
+        signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+        redirect: 'error',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/plain, */*',
+          'User-Agent': 'axios/1.13.6',
+        },
+        body: JSON.stringify({
+          grant_type: 'refresh_token',
+          refresh_token: refreshTokenValue,
+          client_id: CLIENT_ID,
+        }),
+      })
 
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {})
-      return { type: 'failed', status: response.status }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {})
+        return { type: 'failed', status: response.status }
+      }
+
+      const tokens = await parseTokenResponse(response)
+      if (!tokens) return { type: 'failed', status: response.status }
+
+      return {
+        type: 'success',
+        ...tokens,
+      }
+    } catch (error) {
+      if (isUndispatchedNetworkError(error)) {
+        if (attempt + 1 < UNDISPATCHED_REFRESH_ATTEMPTS) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, UNDISPATCHED_REFRESH_DELAYS_MS[attempt] ?? 0)
+          })
+          continue
+        }
+        return { type: 'failed', status: 0, undispatched: true }
+      }
+      if (isTransientNetworkError(error)) return { type: 'failed', status: 0 }
+      throw error
     }
-
-    const tokens = await parseTokenResponse(response)
-    if (!tokens) return { type: 'failed', status: response.status }
-
-    return {
-      type: 'success',
-      ...tokens,
-    }
-  } catch (error) {
-    if (isTransientNetworkError(error)) return { type: 'failed', status: 0 }
-    throw error
   }
+
+  return { type: 'failed', status: 0, undispatched: true }
 }

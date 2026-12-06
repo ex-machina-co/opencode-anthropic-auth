@@ -472,6 +472,50 @@ describe('refreshToken', () => {
     expect(setTimeoutSpy).not.toHaveBeenCalled()
   })
 
+  test('retries a DNS failure that never reached the provider, then succeeds', async () => {
+    let attempts = 0
+    spyOn(globalThis, 'fetch').mockImplementation((() => {
+      attempts++
+      if (attempts === 1) {
+        return Promise.reject(
+          new TypeError('getaddrinfo ENOTFOUND platform.claude.com'),
+        )
+      }
+      return Promise.resolve(
+        Response.json({
+          refresh_token: 'new-refresh',
+          access_token: 'new-access',
+          expires_in: 3600,
+        }),
+      )
+    }) as unknown as typeof fetch)
+
+    const result = await refreshToken('old-refresh')
+
+    expect(result.type).toBe('success')
+    if (result.type !== 'success') throw new Error('unreachable')
+    expect(result.access).toBe('new-access')
+    expect(result.refresh).toBe('new-refresh')
+    expect(attempts).toBe(2)
+  })
+
+  test('reports exhausted undispatched failures without consuming the token', async () => {
+    let attempts = 0
+    spyOn(globalThis, 'fetch').mockImplementation((() => {
+      attempts++
+      return Promise.reject(
+        Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:443'), {
+          code: 'ECONNREFUSED',
+        }),
+      )
+    }) as unknown as typeof fetch)
+
+    const result = await refreshToken('old-refresh')
+
+    expect(result).toEqual({ type: 'failed', status: 0, undispatched: true })
+    expect(attempts).toBe(3)
+  })
+
   test('does not retry non-network exceptions', async () => {
     const failure = new Error('unexpected parser failure')
     const fetchSpy = spyOn(globalThis, 'fetch').mockRejectedValue(failure)

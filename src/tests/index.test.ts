@@ -539,6 +539,56 @@ describe('integration registration', () => {
     }
   })
 
+  test('an undispatched refresh failure does not block a later retry', async () => {
+    const { ctx, integrationMethods } = createMockContext()
+    const refresh = `undispatched-${crypto.randomUUID()}`
+    let tokenRequests = 0
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = mock(() => {
+      tokenRequests++
+      if (tokenRequests <= 3) {
+        return Promise.reject(
+          new TypeError('getaddrinfo ENOTFOUND platform.claude.com'),
+        )
+      }
+      return Promise.resolve(
+        Response.json({
+          refresh_token: 'new-refresh',
+          access_token: 'new-access',
+          expires_in: 3600,
+        }),
+      )
+    }) as unknown as typeof fetch
+
+    try {
+      await plugin.setup(ctx as any)
+      const registration = integrationMethods[0] as any
+      const credential = {
+        type: 'oauth' as const,
+        methodID: 'claude-max',
+        refresh,
+        access: 'old-access',
+        expires: Date.now() - 1000,
+      }
+
+      await expect(registration.refresh(credential)).rejects.toThrow(
+        'Anthropic token refresh failed: 0',
+      )
+      const rotated = await registration.refresh(credential)
+
+      expect(tokenRequests).toBe(4)
+      expect(rotated).toEqual({
+        type: 'oauth',
+        methodID: 'claude-max',
+        refresh: 'new-refresh',
+        access: 'new-access',
+        expires: rotated.expires,
+      })
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
   test('keeps different refresh tokens isolated across independent setups', async () => {
     const firstContext = createMockContext()
     const secondContext = createMockContext()
