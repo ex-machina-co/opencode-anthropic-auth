@@ -472,6 +472,33 @@ describe('refreshToken', () => {
     expect(setTimeoutSpy).not.toHaveBeenCalled()
   })
 
+  test('does not treat network-unreachable errors as provably undispatched', async () => {
+    for (const [code, message] of [
+      ['ENETUNREACH', 'connect ENETUNREACH 1.2.3.4:443'],
+      ['EHOSTUNREACH', 'read EHOSTUNREACH'],
+    ] as const) {
+      let attempts = 0
+      const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(
+        ((handler: () => unknown) => {
+          handler()
+          return 0
+        }) as unknown as typeof setTimeout,
+      )
+      spyOn(globalThis, 'fetch').mockImplementation((() => {
+        attempts++
+        return Promise.reject(Object.assign(new Error(message), { code }))
+      }) as unknown as typeof fetch)
+
+      const result = await refreshToken('old-refresh')
+
+      // These can occur mid-flight, so they must not be retried or marked undispatched.
+      expect(result).toEqual({ type: 'failed', status: 0 })
+      expect(attempts).toBe(1)
+      expect(setTimeoutSpy).not.toHaveBeenCalled()
+      mock.restore()
+    }
+  })
+
   test('retries a DNS failure that never reached the provider, then succeeds', async () => {
     let attempts = 0
     spyOn(globalThis, 'fetch').mockImplementation((() => {

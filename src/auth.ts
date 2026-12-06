@@ -128,6 +128,7 @@ const TRANSIENT_CODES = new Set([
   'ETIMEDOUT',
   'EPIPE',
   'ENETUNREACH',
+  'EHOSTUNREACH',
   'EAI_AGAIN',
   'UND_ERR_CONNECT_TIMEOUT',
   'UND_ERR_SOCKET',
@@ -140,12 +141,12 @@ const TRANSIENT_MESSAGES = [
   'other side closed',
 ]
 // These happen before dispatch: the provider cannot have consumed the token.
+// ENETUNREACH/EHOSTUNREACH are intentionally excluded: they can also occur mid-flight
+// (e.g. ICMP unreachable or interface down after send), so they are not provably pre-dispatch.
 const UNDISPATCHED_CODES = new Set([
   'ENOTFOUND',
   'EAI_AGAIN',
   'ECONNREFUSED',
-  'ENETUNREACH',
-  'EHOSTUNREACH',
   'EADDRNOTAVAIL',
   'UND_ERR_CONNECT_TIMEOUT',
 ])
@@ -154,8 +155,6 @@ const UNDISPATCHED_MESSAGES = [
   'enotfound',
   'eai_again',
   'econnrefused',
-  'enetunreach',
-  'ehostunreach',
   'eaddrnotavail',
   'name or service not known',
   'temporary failure in name resolution',
