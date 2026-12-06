@@ -24,13 +24,15 @@ type TokenResponse = {
   expires_in: number
 }
 
-const TOKEN_TIMEOUT_MS = 30_000
+// Must be well under OpenCode's outer credential-refresh timeout (~30s) so we can retry within it.
+const TOKEN_TIMEOUT_MS = 10_000
 // Attempts for refresh failures before a request can be dispatched (DNS lookup, refused or unreachable connect):
 // the provider never receives the token, so retrying cannot replay a consumed one. Anything past dispatch keeps
 // the single-attempt rule below.
-const UNDISPATCHED_REFRESH_ATTEMPTS = 10
 const UNDISPATCHED_REFRESH_BASE_DELAY_MS = 500
 const UNDISPATCHED_REFRESH_MAX_DELAY_MS = 30_000
+const UNDISPATCHED_REFRESH_MAX_WAIT_MS = 2 * 60 * 60_000
+const UNDISPATCHED_REFRESH_MAX_ATTEMPTS = 240
 
 function undispatchedRefreshDelayMs(attempt: number): number {
   return Math.min(
@@ -390,11 +392,12 @@ export type RefreshResult =
 /**
  * Exchange a refresh token for a new access/refresh token pair.
  * Refresh tokens may rotate after a request reaches the provider. Retrying an
- * ambiguous 5xx, timeout, network failure, or response-body failure can replay
- * an already consumed token, so each call makes exactly one token request once
- * a request may have been dispatched. Undispatched failures (DNS lookup,
- * refused or unreachable connect) never reach the provider: those alone are
- * retried a bounded number of times and reported as undispatched.
+ * ambiguous 5xx or response-body failure can replay an already consumed token,
+ * so each call makes exactly one token request once a request may have been
+ * dispatched. Network/timeout failures where we got no usable response are
+ * retried with bounded exponential backoff; undispatched failures (DNS lookup,
+ * refused/unreachable connect) are also marked undispatched so callers do not
+ * block the token.
  */
 export async function refreshToken(
   refreshTokenValue: string,
@@ -403,7 +406,12 @@ export async function refreshToken(
     return { type: 'failed', status: 400 }
   }
 
-  for (let attempt = 0; attempt < UNDISPATCHED_REFRESH_ATTEMPTS; attempt++) {
+  const started = Date.now()
+  for (
+    let attempt = 0;
+    attempt < UNDISPATCHED_REFRESH_MAX_ATTEMPTS;
+    attempt++
+  ) {
     try {
       const response = await fetch(TOKEN_URL, {
         method: 'POST',
@@ -434,19 +442,28 @@ export async function refreshToken(
         ...tokens,
       }
     } catch (error) {
-      if (isUndispatchedNetworkError(error)) {
-        if (attempt + 1 < UNDISPATCHED_REFRESH_ATTEMPTS) {
+      const undispatched = isUndispatchedNetworkError(error)
+      if (undispatched || isTransientNetworkError(error)) {
+        const delay = undispatchedRefreshDelayMs(attempt)
+        const last = attempt + 1 >= UNDISPATCHED_REFRESH_MAX_ATTEMPTS
+        if (
+          !last &&
+          Date.now() - started + delay < UNDISPATCHED_REFRESH_MAX_WAIT_MS
+        ) {
           await new Promise<void>((resolve) => {
-            setTimeout(resolve, undispatchedRefreshDelayMs(attempt))
+            setTimeout(resolve, delay)
           })
           continue
         }
-        return { type: 'failed', status: 0, undispatched: true }
+        return {
+          type: 'failed',
+          status: 0,
+          ...(undispatched ? { undispatched: true } : {}),
+        }
       }
-      if (isTransientNetworkError(error)) return { type: 'failed', status: 0 }
       throw error
     }
   }
 
-  return { type: 'failed', status: 0, undispatched: true }
+  return { type: 'failed', status: 0 }
 }

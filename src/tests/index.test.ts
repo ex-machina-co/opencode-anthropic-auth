@@ -467,13 +467,6 @@ describe('integration registration', () => {
   test.each([
     ['HTTP 503', () => Promise.resolve(new Response('busy', { status: 503 }))],
     [
-      'network failure status 0',
-      () =>
-        Promise.reject(
-          Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }),
-        ),
-    ],
-    [
       'malformed 200 body',
       () => Promise.resolve(new Response('{', { status: 200 })),
     ],
@@ -508,6 +501,49 @@ describe('integration registration', () => {
       expect(tokenRequests).toBe(1)
     } finally {
       globalThis.fetch = originalFetch
+    }
+  })
+
+  test('retries a transient network failure status 0 and does not block later setups', async () => {
+    const firstContext = createMockContext()
+    const secondContext = createMockContext()
+    const refresh = `ambiguous-network-failure-status-0`
+    let tokenRequests = 0
+    const originalFetch = globalThis.fetch
+    const originalSetTimeout = globalThis.setTimeout
+    globalThis.setTimeout = ((handler: () => unknown) => {
+      handler()
+      return 0
+    }) as unknown as typeof setTimeout
+    globalThis.fetch = mock(() => {
+      tokenRequests++
+      return Promise.reject(
+        Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }),
+      )
+    }) as unknown as typeof fetch
+
+    try {
+      await Promise.all([
+        plugin.setup(firstContext.ctx as any),
+        plugin.setup(secondContext.ctx as any),
+      ])
+      const firstRegistration = firstContext.integrationMethods[0] as any
+      const secondRegistration = secondContext.integrationMethods[0] as any
+      const credential = {
+        type: 'oauth' as const,
+        methodID: 'claude-max',
+        refresh,
+        access: 'old-access',
+        expires: Date.now() - 1000,
+      }
+
+      await expect(firstRegistration.refresh(credential)).rejects.toThrow()
+      await expect(secondRegistration.refresh(credential)).rejects.toThrow()
+      // Retried with backoff (240 attempts) but not blocked, so a later setup can try again.
+      expect(tokenRequests).toBe(480)
+    } finally {
+      globalThis.fetch = originalFetch
+      globalThis.setTimeout = originalSetTimeout
     }
   })
 
@@ -551,7 +587,7 @@ describe('integration registration', () => {
     }) as unknown as typeof setTimeout
     globalThis.fetch = mock(() => {
       tokenRequests++
-      if (tokenRequests <= 10) {
+      if (tokenRequests <= 240) {
         return Promise.reject(
           new TypeError('getaddrinfo ENOTFOUND platform.claude.com'),
         )
@@ -581,7 +617,7 @@ describe('integration registration', () => {
       )
       const rotated = await registration.refresh(credential)
 
-      expect(tokenRequests).toBe(11)
+      expect(tokenRequests).toBe(241)
       expect(rotated).toEqual({
         type: 'oauth',
         methodID: 'claude-max',

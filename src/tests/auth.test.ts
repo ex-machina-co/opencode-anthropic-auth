@@ -236,7 +236,7 @@ describe('exchange', () => {
     )
 
     expect(result).toEqual({ type: 'failed' })
-    expect(timeoutSpy).toHaveBeenCalledWith(30_000)
+    expect(timeoutSpy).toHaveBeenCalledWith(10_000)
   })
 
   test('rejects an oversized token response', async () => {
@@ -441,7 +441,7 @@ describe('refreshToken', () => {
     expect(attempts).toBe(1)
   })
 
-  test('does not retry a connection reset', async () => {
+  test('retries a connection reset with backoff', async () => {
     let attempts = 0
     const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(((
       handler: () => unknown,
@@ -467,23 +467,23 @@ describe('refreshToken', () => {
 
     const result = await refreshToken('old-refresh')
 
-    expect(result).toEqual({ type: 'failed', status: 0 })
-    expect(attempts).toBe(1)
-    expect(setTimeoutSpy).not.toHaveBeenCalled()
+    expect(result.type).toBe('success')
+    expect(attempts).toBe(2)
+    expect(setTimeoutSpy).toHaveBeenCalled()
   })
 
-  test('does not treat network-unreachable errors as provably undispatched', async () => {
+  test('retries network-unreachable errors but does not mark them undispatched', async () => {
     for (const [code, message] of [
       ['ENETUNREACH', 'connect ENETUNREACH 1.2.3.4:443'],
       ['EHOSTUNREACH', 'read EHOSTUNREACH'],
     ] as const) {
       let attempts = 0
-      const setTimeoutSpy = spyOn(globalThis, 'setTimeout').mockImplementation(
-        ((handler: () => unknown) => {
-          handler()
-          return 0
-        }) as unknown as typeof setTimeout,
-      )
+      spyOn(globalThis, 'setTimeout').mockImplementation(((
+        handler: () => unknown,
+      ) => {
+        handler()
+        return 0
+      }) as unknown as typeof setTimeout)
       spyOn(globalThis, 'fetch').mockImplementation((() => {
         attempts++
         return Promise.reject(Object.assign(new Error(message), { code }))
@@ -491,10 +491,9 @@ describe('refreshToken', () => {
 
       const result = await refreshToken('old-refresh')
 
-      // These can occur mid-flight, so they must not be retried or marked undispatched.
+      // These can occur mid-flight, so they must not be marked undispatched.
       expect(result).toEqual({ type: 'failed', status: 0 })
-      expect(attempts).toBe(1)
-      expect(setTimeoutSpy).not.toHaveBeenCalled()
+      expect(attempts).toBe(240)
       mock.restore()
     }
   })
@@ -546,7 +545,7 @@ describe('refreshToken', () => {
     const result = await refreshToken('old-refresh')
 
     expect(result).toEqual({ type: 'failed', status: 0, undispatched: true })
-    expect(attempts).toBe(10)
+    expect(attempts).toBe(240)
   })
 
   test('does not retry non-network exceptions', async () => {
@@ -623,7 +622,7 @@ describe('refreshToken', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1)
   })
 
-  test('does not retry a timed-out request', async () => {
+  test('retries a timed-out request', async () => {
     let attempts = 0
     const timeout = new AbortController()
     const timeoutSpy = spyOn(AbortSignal, 'timeout').mockReturnValue(
@@ -661,12 +660,12 @@ describe('refreshToken', () => {
 
     const result = await refreshToken('old-refresh')
 
-    expect(result).toEqual({ type: 'failed', status: 0 })
-    expect(attempts).toBe(1)
-    expect(timeoutSpy).toHaveBeenCalledWith(30_000)
+    expect(result.type).toBe('success')
+    expect(attempts).toBe(2)
+    expect(timeoutSpy).toHaveBeenCalledWith(10_000)
   })
 
-  test('does not retry when token response body streaming times out', async () => {
+  test('retries when token response body streaming times out', async () => {
     let attempts = 0
     const timeout = new AbortController()
     spyOn(AbortSignal, 'timeout').mockReturnValue(timeout.signal)
@@ -706,11 +705,11 @@ describe('refreshToken', () => {
 
     const result = await refreshToken('old-refresh')
 
-    expect(result).toEqual({ type: 'failed', status: 0 })
-    expect(attempts).toBe(1)
+    expect(result.type).toBe('success')
+    expect(attempts).toBe(2)
   })
 
-  test('does not retry a terminated token response body', async () => {
+  test('retries a terminated token response body', async () => {
     let attempts = 0
     spyOn(globalThis, 'setTimeout').mockImplementation(((
       handler: () => unknown,
@@ -743,7 +742,7 @@ describe('refreshToken', () => {
 
     const result = await refreshToken('old-refresh')
 
-    expect(result).toEqual({ type: 'failed', status: 0 })
-    expect(attempts).toBe(1)
+    expect(result.type).toBe('success')
+    expect(attempts).toBe(2)
   })
 })
