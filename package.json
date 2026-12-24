@@ -42,6 +42,6 @@
     "dedent": "^1.7.2",
     "lefthook": "2.1.14",
     "turbo": "2.9.18",
-    "typescript": "6.0.3"
+    "typescript": "7.1.2"
   }
 }
